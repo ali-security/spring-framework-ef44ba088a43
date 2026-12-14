@@ -16,7 +16,11 @@
 
 package org.springframework.util;
 
+import java.lang.reflect.Field;
+import java.util.concurrent.locks.Lock;
+
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -106,6 +110,90 @@ class ConcurrentLruCacheTests {
 		assertThat(this.cache.contains("k1")).isFalse();
 		assertThat(this.cache.contains("k2")).isFalse();
 		assertThat(this.cache.contains("k3")).isTrue();
+	}
+
+	@Test
+	@Timeout(10)
+	void writerWaitsForEvictionLockWhenTooManyWriteOperationsArePending() throws Exception {
+		int writes = 5_000;
+
+		// Hold the eviction lock so that pending write operations cannot be drained
+		// opportunistically: once too many of them pile up, the writer must wait.
+		Field evictionLockField = ConcurrentLruCache.class.getDeclaredField("evictionLock");
+		evictionLockField.setAccessible(true);
+		Lock evictionLock = (Lock) evictionLockField.get(this.cache);
+
+		Thread writer = new Thread(() -> {
+			for (int i = 0; i < writes; i++) {
+				this.cache.get("k" + i);
+			}
+		});
+
+		evictionLock.lock();
+		try {
+			writer.start();
+			while (writer.isAlive() && writer.getState() != Thread.State.WAITING) {
+				Thread.sleep(10);
+			}
+			assertThat(writer.getState()).as("writer state").isEqualTo(Thread.State.WAITING);
+			assertThat(this.cache.size()).as("cache size").isLessThan(writes);
+		}
+		finally {
+			evictionLock.unlock();
+		}
+		writer.join();
+
+		assertThat(this.cache.size()).as("cache size").isEqualTo(this.cache.capacity());
+	}
+
+	@Test
+	@Timeout(10)
+	void concurrentWritersOfDistinctKeysCannotGrowCacheUnbounded() throws Exception {
+		int writerCount = 4;
+		int writesPerWriter = 5_000;
+
+		// Hold the eviction lock to simulate drains lagging behind concurrent writers:
+		// pending write operations must stay bounded instead of growing with each new key.
+		Field evictionLockField = ConcurrentLruCache.class.getDeclaredField("evictionLock");
+		evictionLockField.setAccessible(true);
+		Lock evictionLock = (Lock) evictionLockField.get(this.cache);
+
+		Thread[] writers = new Thread[writerCount];
+		for (int w = 0; w < writerCount; w++) {
+			String prefix = "w" + w + "-k";
+			writers[w] = new Thread(() -> {
+				for (int i = 0; i < writesPerWriter; i++) {
+					this.cache.get(prefix + i);
+				}
+			});
+		}
+
+		evictionLock.lock();
+		try {
+			for (Thread writer : writers) {
+				writer.start();
+			}
+			for (Thread writer : writers) {
+				while (writer.isAlive() && writer.getState() != Thread.State.WAITING) {
+					Thread.sleep(10);
+				}
+				assertThat(writer.getState()).as("writer state").isEqualTo(Thread.State.WAITING);
+			}
+			// At most 64 * 16 pending writes, plus the one write per writer that triggered the wait
+			assertThat(this.cache.size()).as("cache size").isLessThanOrEqualTo(64 * 16 + writerCount);
+		}
+		finally {
+			evictionLock.unlock();
+		}
+		for (Thread writer : writers) {
+			writer.join();
+		}
+
+		// Each uncontended write drains up to 16 pending operations: flush any leftovers
+		for (int i = 0; i < 100; i++) {
+			this.cache.get("drain-k" + i);
+		}
+		assertThat(this.cache.size()).as("cache size").isEqualTo(this.cache.capacity());
 	}
 
 }
